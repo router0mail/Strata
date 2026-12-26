@@ -72,7 +72,9 @@ __global__ void __launch_bounds__(256) k_rshm_take(PipeView v, uint32_t n, uint3
         for (uint32_t it = 1;; ++it) {
             if ((int32_t) (sys_load(v.job_seq) - n) >= 0) break;
             if (sys_load(v.cancel) != 0) { st = kCancel; break; }
-            if (budget_us != 0u && (it & 15u) == 0u && pipe_now_ns() - t0 > (unsigned long long) budget_us * 1000ull) { st = kGaveUp; break; }
+            // (the count is a second limit, should the card's clock stand still: a turn takes about a microsecond)
+            if (budget_us != 0u && (it & 15u) == 0u &&
+                (pipe_now_ns() - t0 > (unsigned long long) budget_us * 1000ull || it > budget_us * 8u + 10000u)) { st = kGaveUp; break; }
             pipe_pause();
         }
         __threadfence_system();

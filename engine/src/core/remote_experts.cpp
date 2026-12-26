@@ -1226,6 +1226,9 @@ int RemoteExperts::serve_shm_main(int argc, char** argv) {
     constexpr uint32_t kTakeUs = 0, kPark = 0;
 #endif
     helper.take_us_ = env_u32("STRATA_RSHM_TAKE_US", kTakeUs);
+#if defined(_WIN32)
+    helper.take_us_ = std::clamp<uint32_t>(helper.take_us_, 1u, 500000u);   // never without a limit here
+#endif
     hd->helper_parks = env_u32("STRATA_RSHM_PARK", kPark);
     hd->cap = (uint32_t) CAP;
     hd->max_t = max_t;
