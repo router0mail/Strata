@@ -1,0 +1,129 @@
+name: Two-card probe (Windows)
+# Started by hand. Builds the expert helper's host test and the hand-off probe for NVIDIA and AMD; no card is needed to build.
+on:
+  workflow_dispatch:
+  push:
+    branches: [rshm-probe-windows]
+permissions:
+  contents: read
+concurrency:
+  group: rshm-probe
+  cancel-in-progress: true
+jobs:
+  host-test:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Build (MSVC)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl /nologo /std:c++17 /O2 /EHsc /W3 /Iengine\include engine\tests\core\remote_shm_test.cpp engine\src\core\remote_shm_host.cpp /Fe:remote_shm_test.exe || exit /b 1
+      - name: Eight full runs
+        shell: pwsh
+        run: |
+          $bad = 0
+          foreach ($i in 1..8) {
+            .\remote_shm_test.exe *> run-$i.txt; $rc = $LASTEXITCODE
+            $last = (Get-Content run-$i.txt | Where-Object { $_ -match '^(ok|FAIL|PASS|\d+ FAILED|skip)' } | Select-Object -Last 1)
+            Write-Host "run ${i}: exit code $rc, last line: $last"
+            Get-Content run-$i.txt | Where-Object { $_ -match 'FAIL|stop|limit|jobs,|console event|Windows error' } | ForEach-Object { Write-Host "    $_" }
+            if ($rc -ne 0 -or $last -ne 'PASS') { $bad++ }
+          }
+          exit $bad
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: host-test, path: "run-*.txt", retention-days: 4 }
+  nvidia:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: CUDA 13.0 compiler (NVIDIA's redistributable archives)
+        shell: pwsh
+        run: |
+          $b = 'https://developer.download.nvidia.com/compute/cuda/redist/'
+          $m = Invoke-RestMethod "${b}redistrib_13.0.2.json"
+          New-Item -ItemType Directory cuda | Out-Null
+          foreach ($k in 'cuda_nvcc','cuda_cudart','cuda_crt','libnvvm') {
+            $w = $m.$k.'windows-x86_64'; $z = "$k.zip"
+            Invoke-WebRequest ($b + $w.relative_path) -OutFile $z
+            if ((Get-FileHash $z -Algorithm SHA256).Hash -ne $w.sha256) { throw "${k}: wrong checksum" }
+            Expand-Archive $z tmp-$k; Copy-Item "tmp-$k\*\*" cuda -Recurse -Force
+          }
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cuda\bin\nvcc.exe --version
+          cuda\bin\nvcc.exe -std=c++17 -O3 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=[sm_120,compute_120] -Xcompiler "/EHsc /MT" -Iengine\include engine\tests\core\rshm_probe.cu engine\src\core\remote_shm_host.cpp -o rshm_probe_nvidia.exe || exit /b 1
+          rshm_probe_nvidia.exe info
+          echo exit code %errorlevel% (1: no card here, as expected)
+          exit /b 0
+      - uses: actions/upload-artifact@v4
+        with: { name: probe-nvidia, path: rshm_probe_nvidia.exe, retention-days: 4 }
+  amd:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: ROCm compiler and runtime (AMD's Python wheels)
+        shell: pwsh
+        run: |
+          python -m venv D:\rocm
+          D:\rocm\Scripts\python.exe -m pip install --disable-pip-version-check --no-cache-dir --index-url https://nightly.repo.amd.com/rocm/whl-next/ "rocm[devel,device-gfx1201]==10.2.0a20260930"
+          if ($LASTEXITCODE) { exit 1 }
+          D:\rocm\Scripts\rocm-sdk.exe init
+          $r = (D:\rocm\Scripts\rocm-sdk.exe path --root).Trim(); "ROCM=$r" >> $env:GITHUB_ENV; Write-Host "ROCm: found"
+      - name: Build
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "CL_EXE=%ROCM%\lib\llvm\bin\clang++.exe"
+          "%CL_EXE%" -std=c++17 -O2 -Iengine\include -c engine\src\core\remote_shm_host.cpp -o host.o || exit /b 1
+          "%CL_EXE%" -D__HIP_PLATFORM_AMD__=1 -DSTRATA_USE_HIP=1 -x hip --offload-arch=gfx1200 --offload-arch=gfx1201 "--rocm-path=%ROCM%" "--rocm-device-lib-path=%ROCM%\lib\llvm\amdgcn\bitcode" -std=c++17 -O3 -Iengine\include\strata\hip_compat -Iengine\include -isystem "%ROCM%\include" -include engine\include\strata\hip_compat\cuda_runtime.h -c engine\tests\core\rshm_probe.cu -o probe.o || exit /b 1
+          "%CL_EXE%" probe.o host.o -o rshm_probe_amd.exe "-L%ROCM%\lib" -lamdhip64 || exit /b 1
+      - name: The runtime files beside it
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null; Copy-Item rshm_probe_amd.exe out
+          $bin = "$env:ROCM\bin"
+          $hip = (Get-ChildItem $bin -Filter 'amdhip64_*.dll').Name; $com = (Get-ChildItem $bin -Filter 'amd_comgr*.dll').Name
+          $need = python tools\dll_closure.py $bin $hip $com
+          foreach ($f in $need) { $f = $f.Trim(); if ($f -and (Test-Path "$bin\$f")) { Copy-Item "$bin\$f" out } }
+          foreach ($f in 'msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll') { if (-not (Test-Path "out\$f")) { Copy-Item "$env:SystemRoot\System32\$f" out } }
+          Get-ChildItem out | Format-Table Name, Length
+          Set-Location out; .\rshm_probe_amd.exe info; Write-Host "exit code $LASTEXITCODE (1: no card here, as expected)"; exit 0
+      - uses: actions/upload-artifact@v4
+        with: { name: probe-amd, path: out, retention-days: 4 }
+  package:
+    needs: [nvidia, amd]
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { path: got }
+      - name: Put together and start once (no card here)
+        shell: cmd
+        run: |
+          mkdir two-card-probe
+          copy got\probe-nvidia\*.exe two-card-probe >nul
+          copy got\probe-amd\* two-card-probe >nul
+          copy package\* two-card-probe >nul
+          copy LICENSE two-card-probe\LICENSE.txt >nul
+          dir two-card-probe
+          cd two-card-probe
+          call RUN-ME.bat < nul
+          type probe-log.txt
+          del probe-log.txt
+          exit /b 0
+      - uses: actions/upload-artifact@v4
+        with: { name: two-card-probe, path: two-card-probe, retention-days: 4 }
