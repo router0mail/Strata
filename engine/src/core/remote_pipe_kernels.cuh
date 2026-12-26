@@ -7,7 +7,6 @@
 // --remote-expert-shm (remote_shm.hpp): the helper's last step of a job, in its stream: publish `v` on a line of the shared block
 // (mapped host memory) once the kernels before it are done, so neither process waits on a stream query
 namespace strata::core::rshm {
-namespace {
 __global__ void k_rshm_signal(uint32_t* flag, uint32_t v) {
     __threadfence_system();
 #if defined(STRATA_USE_HIP)
@@ -16,7 +15,6 @@ __global__ void k_rshm_signal(uint32_t* flag, uint32_t v) {
     asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(flag), "r"(v) : "memory");
 #endif
 }
-}  // namespace
 __device__ __forceinline__ uint32_t sys_load(const uint32_t* p) {
 #if defined(STRATA_USE_HIP)
     return __hip_atomic_load(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);

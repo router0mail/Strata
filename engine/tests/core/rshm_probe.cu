@@ -19,7 +19,7 @@
 using namespace strata::core::rshm;
 using Clock = std::chrono::steady_clock;
 
-namespace {
+namespace probe {   // named: nvcc mixes up two unnamed ones that hold kernels
 constexpr uint32_t kH = 2048, kTok = 8, kCap = 128, kLayers = 48, kExperts = 512;   // the sizes of a real window, about
 double us(Clock::time_point t) { return std::chrono::duration<double, std::micro>(Clock::now() - t).count(); }
 bool ck(cudaError_t e, const char* what) {
@@ -82,11 +82,10 @@ struct Gpu {
     unsigned long long* dslots = nullptr;
     uint32_t* dskip = nullptr;
 
-    template <class T> bool map(T* host, const T** dev, const char* what) {
+    template <class T> T* dev_ptr(T* host, bool& ok) {   // the block's part as the card sees it
         void* z = nullptr;
-        if (!ck(cudaHostGetDevicePointer(&z, (void*) host, 0), what)) return false;
-        *dev = (const T*) z;
-        return true;
+        if (ok) ok = ck(cudaHostGetDevicePointer(&z, (void*) host, 0), "map the block");
+        return (T*) z;
     }
     bool open(int device, bool report) {
         cudaDeviceProp p{};
@@ -97,14 +96,18 @@ struct Gpu {
                                                     e == cudaSuccess ? "accepted" : cudaGetErrorString(e));
         if (e != cudaSuccess) return false;
         uint8_t* b = (uint8_t*) hd;
-        const uint32_t* z = nullptr;
-        bool ok = map((const float*) (b + hd->off_x), (const float**) &zx, "map x") && map((const float*) (b + hd->off_out), (const float**) &zout, "map rows");
-        ok = ok && map((const uint32_t*) &hd->job_seq.v, &v.job_seq, "map") && map((const uint32_t*) &hd->cancel.v, &v.cancel, "map") && map((const int32_t*) hd->ring, &v.ring, "map");
-        ok = ok && map((const Job*) &hd->job, &v.job, "map") && map((const int32_t*) (b + hd->off_groups), &v.groups, "map");
-        ok = ok && map((const uint32_t*) &hd->done_seq.v, &z, "map"); v.done = zdone = (uint32_t*) z;
-        ok = ok && map((const uint32_t*) &hd->passed_seq.v, &z, "map"); v.passed = (uint32_t*) z;
-        ok = ok && map((const uint32_t*) &hd->redo_seq.v, &z, "map"); v.redo = (uint32_t*) z;
-        ok = ok && map((const uint32_t*) &hd->gave_up.v, &z, "map"); v.gave_up = (uint32_t*) z;
+        bool ok = true;
+        zx = dev_ptr((float*) (b + hd->off_x), ok);
+        zout = dev_ptr((float*) (b + hd->off_out), ok);
+        v.job_seq = dev_ptr(&hd->job_seq.v, ok);
+        v.cancel = dev_ptr(&hd->cancel.v, ok);
+        v.ring = dev_ptr(hd->ring, ok);
+        v.job = dev_ptr(&hd->job, ok);
+        v.groups = dev_ptr((int32_t*) (b + hd->off_groups), ok);
+        v.done = zdone = dev_ptr(&hd->done_seq.v, ok);
+        v.passed = dev_ptr(&hd->passed_seq.v, ok);
+        v.redo = dev_ptr(&hd->redo_seq.v, ok);
+        v.gave_up = dev_ptr(&hd->gave_up.v, ok);
         v.cap = hd->cap;
         const std::vector<unsigned long long> slots((size_t) kLayers * kExperts, 1ull);
         return ok && ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream") && ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking), "stream") &&
@@ -322,7 +325,7 @@ int lead(const std::string& name, int jobs) {
     std::printf(bad == 0 ? "DONE\n" : "DONE, WITH WRONG VALUES\n");
     return bad != 0;
 }
-}  // namespace
+}  // namespace probe
 
 int main(int argc, char** argv) {
     int device = 0, jobs = 5000;
@@ -334,9 +337,9 @@ int main(int argc, char** argv) {
         if (a == "--take-us") take_us = (uint32_t) std::atoi(argv[i + 1]);
     }
     const std::string m = argc > 1 ? argv[1] : "";
-    if (m == "check") return check(device);
-    if (m == "serve" && argc > 2) return serve(argv[2], device, take_us);
-    if (m == "lead" && argc > 2) return lead(argv[2], jobs);
+    if (m == "check") return probe::check(device);
+    if (m == "serve" && argc > 2) return probe::serve(argv[2], device, take_us);
+    if (m == "lead" && argc > 2) return probe::lead(argv[2], jobs);
     std::printf("rshm_probe check [--device N] | serve NAME [--device N] [--take-us U] | lead NAME [--jobs J]\n");
     return 2;
 }
