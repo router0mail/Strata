@@ -1801,7 +1801,7 @@ void usage() {
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
                  "  --remote-expert-opt   enable remote-expert decode optimizations (serve mode)\n"
                  "  --remote-expert-shm NAME  use the expert helper process NAME on this PC: it may be another vendor's build on\n"
-                 "                       another card (docs/MULTI_GPU.md; Linux, opt-in)\n"
+                 "                       another card (docs/MULTI_GPU.md; opt-in)\n"
                  "  --remote-expert-serve NAME --pack DIR --native GGUF [--device N]  be that helper: hold and compute experts only\n"
                  "  --expert-cache-remote-placement stripe|layer  distribute expert ranks or whole\n"
                  "                       layers across CUDA1..3 (default: stripe)\n"
@@ -13987,7 +13987,7 @@ int main(int argc, char** argv) {
             if (strict) return 1;
         } else {
             std::fprintf(stderr, "strata generate: helper %s (%s): %lld experts, %.2f GiB (its upload %.1f s, %.1f s here); with the "
-                                 "primary's %lld that is %lld of %lld on the GPUs; results return through /dev/shm\n",
+                                 "primary's %lld that is %lld of %lld on the GPUs; results return through shared memory\n",
                          o.remote_expert_shm.c_str(), shm_experts.shm_device(), (long long) shm_experts.resident(), shm_experts.gib(),
                          shm_experts.shm_load_s(), std::chrono::duration<double>(Clock::now() - th0).count(),
                          (long long) xcache.slots(), (long long) (shm_experts.resident() + xcache.slots()),

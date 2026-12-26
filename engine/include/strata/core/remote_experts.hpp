@@ -103,10 +103,11 @@ private:
     bool serve_alloc_(int device, std::string& err);
     bool serve_load_(const std::vector<std::pair<int32_t, int32_t>>& pairs, ExpertSource& source, int64_t layers,
                      int64_t experts, std::string& err);
+    struct PipeOps;
+    void flush_(cudaStream_t s);
     bool serve_job_(void* hdr, uint32_t seq, std::string& err, cudaStream_t s, bool wait);
     bool pipe_setup_(void* hdr, int64_t layers, int64_t experts, std::string& err);
     bool pipe_slots_(int64_t layers, int64_t experts, std::string& err);
-    std::pair<uint64_t, uint64_t> serve_pipe_(void* hdr, int lead, uint32_t session, std::string& err);
     bool shm_ = false;
     bool shm_lost_ = false;
     double shm_wait_max_ms_ = 0.0;
@@ -114,6 +115,8 @@ private:
     void* shm_base_ = nullptr;
     uint64_t shm_size_ = 0;
     int shm_helper_pid_ = 0;
+    uint64_t shm_helper_born_ = 0;
+    rshm::Bell bell_;              ///< wakes the helper (lead) / sleeps on it (helper)
     uint32_t shm_seq_ = 0;
     uint32_t shm_timeout_ms_ = 30000;
     int64_t shm_resident_ = 0;
@@ -124,9 +127,9 @@ private:
     uint32_t* z_shm_done_ = nullptr; ///< helper: the block's done line as its GPU sees it
     bool serve_signal_ = false;      ///< helper: mapped group table + in-stream completion (STRATA_RSHM_SIGNAL)
     bool pipe_ = false;              ///< helper: jobs taken by queued kernels (STRATA_RSHM_PIPE)
+    uint32_t take_us_ = 0;           ///< helper, pipe: a queued take's time limit (STRATA_RSHM_TAKE_US)
     std::vector<int32_t> class_of_;  ///< helper, pipe: per layer its expert format class
     std::vector<strata::kernels::NativeExpertLayout> class_L_;
-    int32_t* d_class_of_ = nullptr;
     unsigned long long* d_slot_ptr_ = nullptr;   ///< helper, pipe: per (layer, expert) its slot's device address, 0 = not here
     void* d_pmeta_ = nullptr;
     uint32_t* d_skip_ = nullptr;

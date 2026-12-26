@@ -1,4 +1,5 @@
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/remote_pipe.hpp"
 #include "strata/core/remote_shm.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
@@ -16,15 +17,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
-#if !defined(_WIN32)
-#include <errno.h>
-#include <fcntl.h>
-#include <sched.h>
-#include <signal.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace strata::core {
 namespace {
@@ -547,50 +539,7 @@ void RemotePrefillSource::warn(const std::string& err) {
 // any vendor's build) maps the experts to its slots, runs the same grouped kernels on x read in place and writes the compact
 // rows into the block; finish() copies them into the pinned output rows, as the zero-copy in-process tier does.
 
-namespace rshm {
-#if defined(_WIN32)
-void* shm_create(const std::string&, uint64_t, std::string& err) { err = "not available on Windows"; return nullptr; }
-void* shm_open_existing(const std::string&, uint64_t&, std::string& err) { err = "not available on Windows"; return nullptr; }
-void shm_close(void*, uint64_t) {}
-void shm_remove(const std::string&) {}
-bool pid_alive(int) { return true; }
-#else
-void* shm_create(const std::string& name, uint64_t bytes, std::string& err) {
-    const std::string n = "/" + name;
-    shm_unlink(n.c_str());
-    const int fd = shm_open(n.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-    if (fd < 0) { err = "shm_open(" + n + "): " + std::strerror(errno); return nullptr; }
-    if (ftruncate(fd, (off_t) bytes) != 0) { err = "ftruncate(" + n + "): " + std::strerror(errno); ::close(fd); shm_unlink(n.c_str()); return nullptr; }
-    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (p == MAP_FAILED) { err = "mmap(" + n + "): " + std::strerror(errno); shm_unlink(n.c_str()); return nullptr; }
-    std::memset(p, 0, bytes);
-    return p;
-}
-void* shm_open_existing(const std::string& name, uint64_t& bytes, std::string& err) {
-    const std::string n = "/" + name;
-    const int fd = shm_open(n.c_str(), O_RDWR, 0);
-    if (fd < 0) { err = "shm_open(" + n + "): " + std::strerror(errno) + " (is the helper running?)"; return nullptr; }
-    struct stat sb;
-    if (fstat(fd, &sb) != 0 || sb.st_size < (off_t) sizeof(Hdr)) { err = "shm " + n + ": bad size"; ::close(fd); return nullptr; }
-    bytes = (uint64_t) sb.st_size;
-    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (p == MAP_FAILED) { err = "mmap(" + n + "): " + std::strerror(errno); return nullptr; }
-    return p;
-}
-void shm_close(void* p, uint64_t bytes) { if (p) munmap(p, bytes); }
-void shm_remove(const std::string& name) { shm_unlink(("/" + name).c_str()); }
-bool pid_alive(int pid) { return pid > 0 && (kill(pid, 0) == 0 || errno != ESRCH); }
-#endif
-}  // namespace rshm
-
 namespace {
-inline void spin_pause() {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
-    __builtin_ia32_pause();
-#endif
-}
 double rshm_now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 // FNV-1a over what both processes must agree on: geometry, window, and the expert layout (formats and blob sizes)
@@ -626,55 +575,43 @@ uint32_t env_u32(const char* name, uint32_t dflt) {
     return v != nullptr && v[0] != '\0' ? (uint32_t) std::strtoul(v, nullptr, 10) : dflt;
 }
 
-#if !defined(_WIN32)
-volatile sig_atomic_t g_rshm_stop = 0;
-void rshm_on_signal(int) { g_rshm_stop = 1; }
-#endif
 }  // namespace
 
 const char* RemoteExperts::shm_device() const { return shm_base_ ? ((const rshm::Hdr*) shm_base_)->helper_dev : ""; }
 double RemoteExperts::shm_load_s() const { return shm_base_ ? ((const rshm::Hdr*) shm_base_)->load_s : 0.0; }
-
-namespace {
-std::string rshm_mark(const std::string& name) { return "/dev/shm/" + name + ".lost"; }
-}  // namespace
 
 void RemoteExperts::drop_shm(const std::string& why) {
     if (!shm_ || shm_lost_) return;
     shm_lost_ = true;
     std::fill(shm_held_.begin(), shm_held_.end(), (uint8_t) 0);   // read by the adaptive tier: never resized while it runs
     shm_resident_ = 0;
-    if (shm_base_ != nullptr) rshm::hstore(((rshm::Hdr*) shm_base_)->quit, 1);   // a helper that comes back to life ends the session
-    if (std::FILE* f = std::fopen(rshm_mark(shm_name_).c_str(), "w"); f != nullptr) {
-        std::fprintf(f, "%d\n", shm_helper_pid_);
-        std::fclose(f);
-    }
+    if (shm_base_ != nullptr) { rshm::hstore(((rshm::Hdr*) shm_base_)->quit, 1); bell_.ring(); }   // a helper that comes back to life ends the session
+    rshm::lost_mark_set(shm_name_, (uint32_t) shm_helper_pid_, shm_helper_born_);
     std::fprintf(stderr, "strata: HELPER LOST: %s (%s). This engine goes on without it: its experts are computed on the CPU from RAM, "
                          "and the hot ones move to this card over the next windows; slower, the same model\n", shm_name_.c_str(), why.c_str());
 }
 
 bool RemoteExperts::shm_lost(const std::string& name, std::string& why) {
-    int mark = 0;
-    if (std::FILE* f = std::fopen(rshm_mark(name).c_str(), "r"); f != nullptr) {
-        if (std::fscanf(f, "%d", &mark) != 1) mark = -1;
-        std::fclose(f);
-    }
+    uint32_t mark = 0;
+    uint64_t mark_born = 0;
+    const bool marked = rshm::lost_mark_get(name, mark, mark_born);
     uint64_t bytes = 0;
     std::string e;
     void* base = rshm::shm_open_existing(name, bytes, e);
     if (base == nullptr) {
         why = "it stopped while an engine used it";
-        return mark != 0;                       // never seen: a wrong name or a helper not started yet, open_shm() says so
+        return marked;                       // never seen: a wrong name or a helper not started yet, open_shm() says so
     }
     const auto* hd = (const rshm::Hdr*) base;
     const bool ours = bytes >= sizeof(rshm::Hdr) && hd->magic == rshm::kMagic && hd->version == rshm::kVersion;
-    const int pid = ours ? (int) hd->helper_pid : 0;
-    const bool served = ours && hd->lead_pid != 0, alive = ours && rshm::pid_alive(pid);
+    const uint32_t pid = ours ? hd->helper_pid : 0;
+    const uint64_t born = ours ? hd->helper_born : 0;
+    const bool served = ours && hd->lead_pid != 0, alive = ours && rshm::pid_alive((int) pid, born);
     rshm::shm_close(base, bytes);
     if (!ours) return false;
-    if (!alive && (served || mark != 0)) { why = "its process " + std::to_string(pid) + " is gone"; return true; }
-    if (alive && mark == pid) { why = "its process " + std::to_string(pid) + " stopped answering"; return true; }
-    if (alive && mark != 0) (void) std::remove(rshm_mark(name).c_str());   // a new helper
+    if (!alive && (served || marked)) { why = "its process " + std::to_string(pid) + " is gone"; return true; }
+    if (alive && marked && mark == pid && mark_born == born) { why = "its process " + std::to_string(pid) + " stopped answering"; return true; }
+    if (alive && marked) rshm::lost_mark_clear(name);   // a new helper
     return false;
 }
 
@@ -682,6 +619,8 @@ void RemoteExperts::close_shm_() {
     if (shm_base_ != nullptr) {
         auto* hd = (rshm::Hdr*) shm_base_;
         rshm::hstore(hd->quit, 1);
+        bell_.ring();
+        bell_.close();
         rshm::shm_close(shm_base_, shm_size_);
     }
     shm_ = false;
@@ -744,11 +683,8 @@ bool RemoteExperts::open_shm(const std::string& name, int slots, int64_t layers,
     auto* pairs = (int32_t*) ((uint8_t*) base + hd->off_pairs);
     for (size_t i = 0; i < selected.size(); ++i) { pairs[2 * i] = selected[i].first; pairs[2 * i + 1] = selected[i].second; }
     hd->n_pairs = (uint32_t) selected.size();
-#if defined(_WIN32)
-    hd->lead_pid = 0;
-#else
-    hd->lead_pid = (uint32_t) getpid();
-#endif
+    hd->lead_pid = rshm::this_pid();
+    hd->lead_born = rshm::pid_born(hd->lead_pid);
     // a layer-window's rows take well under a millisecond; past this the lead computes them itself (drop_shm), so a limit that is
     // too short costs the helper, never the answer
     hd->timeout_ms = env_u32("STRATA_RSHM_TIMEOUT_MS", 2000);
@@ -758,6 +694,7 @@ bool RemoteExperts::open_shm(const std::string& name, int slots, int64_t layers,
     rshm::hstore(hd->passed_seq, 0);
     rshm::hstore(hd->redo_seq, 0);
     rshm::hstore(hd->quit, 0);
+    if (hd->helper_parks != 0 && !bell_.open(hd, false, err)) return fail(err);
     const uint32_t session = rshm::hload(hd->lead_ready) + 1;
     rshm::hstore(hd->lead_ready, session);
     std::fprintf(stderr, "strata generate: helper %s (%s): %zu experts, %.2f GiB requested; waiting for its upload\n",
@@ -776,6 +713,7 @@ bool RemoteExperts::open_shm(const std::string& name, int slots, int64_t layers,
     shm_base_ = base;
     shm_size_ = bytes;
     shm_helper_pid_ = hpid;
+    shm_helper_born_ = hd->helper_born;
     shm_seq_ = 0;
     shm_timeout_ms_ = hd->timeout_ms;
     n_expert_ = experts;
@@ -822,7 +760,7 @@ bool RemoteExperts::begin_shm_(int64_t layer, const float* x, const int32_t* ids
     if ((int32_t) (seq - rshm::hload(hd->passed_seq)) >= (int32_t) rshm::kRing - 16) {
         const auto g0 = std::chrono::steady_clock::now();
         for (uint32_t it = 1; (int32_t) (seq - rshm::hload(hd->passed_seq)) >= (int32_t) rshm::kRing - 16; ++it) {
-            spin_pause();
+            rshm::cpu_pause();
             if ((it & 0x3fffu) == 0 &&
                 (!rshm::pid_alive(shm_helper_pid_) ||
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count() > (double) shm_timeout_ms_)) {
@@ -835,6 +773,7 @@ bool RemoteExperts::begin_shm_(int64_t layer, const float* x, const int32_t* ids
         hd->ring[seq & rshm::kRingMask] = -(int32_t) layer - 1;
         shm_seq_ = seq;
         rshm::hstore(hd->job_seq, seq);
+        if (hd->helper_parks != 0) bell_.ring();
         return true;
     };
     if (!layers_present_[(size_t) layer]) return post_empty();
@@ -882,6 +821,7 @@ bool RemoteExperts::begin_shm_(int64_t layer, const float* x, const int32_t* ids
     hd->ring[seq & rshm::kRingMask] = (int32_t) layer;
     shm_seq_ = seq;
     rshm::hstore(hd->job_seq, seq);
+    if (hd->helper_parks != 0) bell_.ring();
     ++launched_layers_;
     returned_bytes_ += (uint64_t) dst_.size() * H * sizeof(float);
     full_row_bytes_ += (uint64_t) n * H * sizeof(float);
@@ -893,7 +833,7 @@ bool RemoteExperts::finish_shm_(float* out, std::string& err) {
     auto* hd = (rshm::Hdr*) shm_base_;
     const auto w0 = std::chrono::steady_clock::now();
     for (uint32_t it = 1; (int32_t) (rshm::hload(hd->done_seq) - shm_seq_) < 0; ++it) {
-        spin_pause();
+        rshm::cpu_pause();
         if ((it & 0x3fffu) == 0) {
             const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
             if (rshm::hload(hd->helper_state) != rshm::ST_SERVING || !rshm::pid_alive(shm_helper_pid_)) {
@@ -1046,6 +986,14 @@ bool RemoteExperts::serve_load_(const std::vector<std::pair<int32_t, int32_t>>& 
     return true;
 }
 
+void RemoteExperts::flush_(cudaStream_t s) {
+#if defined(_WIN32)
+    (void) cudaStreamQuery(s);   // WDDM keeps launches back until a driver call hands them over (#2188)
+#else
+    (void) s;
+#endif
+}
+
 bool RemoteExperts::serve_job_(void* hp, uint32_t seq, std::string& err, cudaStream_t s, bool wait) {
     auto* hd = (rshm::Hdr*) hp;
     const rshm::Job j = hd->job;
@@ -1095,11 +1043,12 @@ bool RemoteExperts::serve_job_(void* hp, uint32_t seq, std::string& err, cudaStr
     cudaError_t e;
     if (serve_signal_ && !wait) {   // the stream publishes done_seq itself; the host only checks that everything was queued
         e = rshm::signal_async(z_shm_done_, seq, s);
+        flush_(s);
         prof_us_[0] += std::chrono::duration<double, std::micro>(p1 - p0).count();
         prof_us_[1] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - p1).count();
         return check(e, "expert kernels", err, device_);
     }
-    while ((e = cudaStreamQuery(s)) == cudaErrorNotReady) spin_pause();
+    while ((e = cudaStreamQuery(s)) == cudaErrorNotReady) rshm::cpu_pause();
     const auto p3 = std::chrono::steady_clock::now();
     prof_us_[0] += std::chrono::duration<double, std::micro>(p1 - p0).count();
     prof_us_[1] += std::chrono::duration<double, std::micro>(p2 - p1).count();
@@ -1109,9 +1058,8 @@ bool RemoteExperts::serve_job_(void* hp, uint32_t seq, std::string& err, cudaStr
 
 // STRATA_RSHM_PIPE (default 1): each job's kernels are queued before the job comes - a one-block kernel waits for it inside the
 // GPU (no launch latency once the lead posts it), fills the group table from the block, the grouped kernels run with device
-// counts, and a last kernel publishes done.  The layer format of a queued job is predicted (the jobs are the layers in order); a
-// job of another format, or with more groups than the queued kernels' grid, is published on redo_seq and this host runs it on a
-// second stream the classic way.
+// counts, and a last kernel publishes done.  Jobs the queued kernels could not take run the classic way on a second stream.
+// The host's loop is remote_pipe.hpp.
 bool RemoteExperts::pipe_setup_(void* hp, int64_t layers, int64_t experts, std::string& err) {
     pipe_ = false;
     if (env_u32("STRATA_RSHM_PIPE", 1) == 0) return true;
@@ -1146,12 +1094,11 @@ bool RemoteExperts::pipe_setup_(void* hp, int64_t layers, int64_t experts, std::
     ok = ok && map(&hd->done_seq.v, &z); v.done = (uint32_t*) z;
     ok = ok && map(&hd->passed_seq.v, &z); v.passed = (uint32_t*) z;
     ok = ok && map(&hd->redo_seq.v, &z); v.redo = (uint32_t*) z;
+    ok = ok && map(&hd->gave_up.v, &z); v.gave_up = (uint32_t*) z;
     v.cap = hd->cap;
     if (!ok) { cudaGetLastError(); err = "cannot map the block for the queued kernels"; return false; }
     pv_ = v;
-    if (!check(cudaMalloc((void**) &d_class_of_, (size_t) layers * sizeof(int32_t)), "layer formats", err, device_) ||
-        !check(cudaMemcpy(d_class_of_, class_of_.data(), (size_t) layers * sizeof(int32_t), cudaMemcpyHostToDevice), "layer formats", err, device_) ||
-        !check(cudaMalloc((void**) &d_slot_ptr_, (size_t) layers * (size_t) experts * sizeof(unsigned long long)), "slot table", err, device_) ||
+    if (!check(cudaMalloc((void**) &d_slot_ptr_, (size_t) layers * (size_t) experts * sizeof(unsigned long long)), "slot table", err, device_) ||
         !check(cudaMalloc(&d_pmeta_, sizeof(RemoteMeta)), "queued group table", err, device_) ||
         !check(cudaMalloc((void**) &d_skip_, rshm::kRing * sizeof(uint32_t)), "queued job states", err, device_) ||
         !check(cudaStreamCreateWithFlags(&stream2_, cudaStreamNonBlocking), "redo stream", err, device_))
@@ -1171,79 +1118,41 @@ bool RemoteExperts::pipe_slots_(int64_t layers, int64_t experts, std::string& er
     return check(cudaMemcpy(d_slot_ptr_, t.data(), t.size() * sizeof(t[0]), cudaMemcpyHostToDevice), "slot table", err, device_);
 }
 
-std::pair<uint64_t, uint64_t> RemoteExperts::serve_pipe_(void* hp, int lead, uint32_t session, std::string& err) {
-    // The next job's wait-and-take kernel and its activation quantization are always queued ahead, so the GPU is already running
-    // when the lead posts it.  This host thread watches job_seq too and, the moment a job is posted, queues its grouped kernels
-    // for that job's layer format (read from the block, no prediction) and the completion kernel, then the next job's head.
-    auto* hd = (rshm::Hdr*) hp;
-    auto* pm = (RemoteMeta*) d_pmeta_;
-    const rshm::PipeMeta meta{pm->ptr, pm->start, pm->dst, pm->tok, &pm->count};
-    const int64_t max_t = (int64_t) hd->max_t;
-    const int64_t layers = (int64_t) class_of_.size();
-    uint64_t jobs = 0, empty = 0;
-    auto head = [&](uint32_t n) -> bool {   // wait + take + quantize for job n
-        if (!check(rshm::take_async(pv_, n, -1, (int32_t) CAP, d_slot_ptr_, d_class_of_, (int32_t) n_expert_, meta,
-                                    d_skip_ + (n & rshm::kRingMask), stream_), "queued take", err, device_)) return false;
-        strata::kernels::quantize_q8_1_rows(z_shm_x_, max_t, H, d_q8_, stream_);
+// the GPU work behind rshm::serve_pipe()
+struct RemoteExperts::PipeOps {
+    RemoteExperts& r;
+    rshm::Hdr* hd;
+    std::string& err;
+    rshm::PipeMeta meta;
+    bool take(uint32_t n, uint32_t attempt) {
+        if (!check(rshm::take_async(r.pv_, n, attempt, r.take_us_, (int32_t) CAP, r.d_slot_ptr_, (int32_t) r.n_expert_, meta,
+                                    r.d_skip_ + (n & rshm::kRingMask), r.stream_), "queued take", err, r.device_)) return false;
+        strata::kernels::quantize_q8_1_rows(r.z_shm_x_, (int64_t) hd->max_t, H, r.d_q8_, r.stream_);
         return true;
-    };
-    uint32_t cur = 1, last_redo = rshm::hload(hd->redo_seq);
-    bool alive = head(cur);
-    auto t_act = std::chrono::steady_clock::now();
-    for (uint32_t it = 1; alive && !g_rshm_stop && err.empty(); ++it) {
-        const uint32_t rd = rshm::hload(hd->redo_seq);
-        if (rd != last_redo) {   // a job the take kernel refused (an expert not held here, a bad table): the classic way, on stream 2
-            last_redo = rd;
-            while ((int32_t) (rshm::hload(hd->passed_seq) - rd) < 0 && !g_rshm_stop) spin_pause();
-            std::string jerr;
-            const bool jok = serve_job_(hp, rd, jerr, stream2_, true);
-            if (!jok) {
-                std::snprintf(hd->helper_err, sizeof hd->helper_err, "%s", jerr.c_str());
-                std::fprintf(stderr, "strata --remote-expert-serve: job %u: %s\n", rd, jerr.c_str());
-            }
-            hd->job.status = jok ? 0 : 1;
-            rshm::hstore(hd->done_seq, rd);
-            continue;
-        }
-        const uint32_t js = rshm::hload(hd->job_seq);
-        if ((int32_t) (js - cur) >= 0) {
-            const int32_t r = hd->ring[cur & rshm::kRingMask];
-            if (r >= 0 && r < layers) {
-                const int32_t groups = hd->job.groups, rows = hd->job.rows;
-                strata::kernels::native_expert_grouped(class_L_[(size_t) class_of_[(size_t) r]], meta.ptr, meta.start, meta.count, meta.dst,
-                                                       meta.tok, std::max(1, std::min<int32_t>(groups, (int32_t) CAP)),
-                                                       std::max(1, std::min<int32_t>(rows, (int32_t) CAP)), d_q8_, d_scratch_, z_shm_out_,
-                                                       stream_);
-                ++jobs;
-            } else {
-                ++empty;
-            }
-            if (!check(rshm::give_async(pv_, cur, d_skip_ + (cur & rshm::kRingMask), stream_), "queued give", err, device_)) break;
-            ++cur;
-            if (!head(cur)) break;
-            t_act = std::chrono::steady_clock::now();
-            continue;
-        }
-        if ((it & 0x3ffu) == 0 &&
-            (rshm::hload(hd->quit) != 0 || !rshm::pid_alive(lead) || rshm::hload(hd->lead_ready) != session)) alive = false;
-        if (std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_act).count() > 20000.0)
-            std::this_thread::sleep_for(std::chrono::microseconds(20));
-        else
-            spin_pause();
     }
-    rshm::hstore(hd->cancel, 1);   // the queued head ends without publishing done
-    cudaStreamSynchronize(stream_);
-    cudaGetLastError();
-    rshm::hstore(hd->cancel, 0);
-    return {jobs, empty};
-}
+    bool run(uint32_t, int32_t layer) {
+        const int32_t groups = hd->job.groups, rows = hd->job.rows;
+        strata::kernels::native_expert_grouped(r.class_L_[(size_t) r.class_of_[(size_t) layer]], meta.ptr, meta.start, meta.count, meta.dst,
+                                               meta.tok, std::max(1, std::min<int32_t>(groups, (int32_t) CAP)),
+                                               std::max(1, std::min<int32_t>(rows, (int32_t) CAP)), r.d_q8_, r.d_scratch_, r.z_shm_out_,
+                                               r.stream_);
+        return true;
+    }
+    bool give(uint32_t n, bool rows) {
+        return check(rshm::give_async(r.pv_, n, rows, r.d_skip_ + (n & rshm::kRingMask), r.stream_), "queued give", err, r.device_);
+    }
+    bool flush() { r.flush_(r.stream_); return true; }
+    bool classic(uint32_t n) {
+        std::string why;
+        if (r.serve_job_(hd, n, why, r.stream2_, true)) return true;
+        std::snprintf(hd->helper_err, sizeof hd->helper_err, "%s", why.c_str());
+        std::fprintf(stderr, "strata --remote-expert-serve: job %u: %s\n", n, why.c_str());
+        return false;
+    }
+    bool drain() { return check(cudaStreamSynchronize(r.stream_), "queued kernels", err, r.device_); }
+};
 
 int RemoteExperts::serve_shm_main(int argc, char** argv) {
-#if defined(_WIN32)
-    (void) argc; (void) argv;
-    std::fprintf(stderr, "--remote-expert-serve is not available on Windows\n");
-    return 2;
-#else
     std::string name, pack, native;
     int device = 0;
     for (int i = 1; i < argc; ++i) {
@@ -1309,7 +1218,15 @@ int RemoteExperts::serve_shm_main(int argc, char** argv) {
     if (base == nullptr) { std::fprintf(stderr, "strata --remote-expert-serve: %s\n", err.c_str()); return 1; }
     auto* hd = (rshm::Hdr*) base;
     hd->total_bytes = L.total;
-    hd->helper_pid = (uint32_t) getpid();
+    hd->helper_pid = rshm::this_pid();
+    hd->helper_born = rshm::pid_born(hd->helper_pid);
+#if defined(_WIN32)
+    constexpr uint32_t kTakeUs = 100000, kPark = 1;   // a display card must not run one kernel for 2 s; a nap can last 15 ms
+#else
+    constexpr uint32_t kTakeUs = 0, kPark = 0;
+#endif
+    helper.take_us_ = env_u32("STRATA_RSHM_TAKE_US", kTakeUs);
+    hd->helper_parks = env_u32("STRATA_RSHM_PARK", kPark);
     hd->cap = (uint32_t) CAP;
     hd->max_t = max_t;
     hd->h = (uint32_t) H;
@@ -1323,6 +1240,11 @@ int RemoteExperts::serve_shm_main(int argc, char** argv) {
     hd->off_groups = L.off_groups;
     hd->off_x = L.off_x;
     hd->off_out = L.off_out;
+    if (!helper.bell_.open(hd, true, err)) {
+        std::fprintf(stderr, "strata --remote-expert-serve: %s\n", err.c_str());
+        rshm::shm_remove(name);
+        return 1;
+    }
     // the GPU reads x and writes the result rows in place
     if (!check(cudaHostRegister(base, L.total, cudaHostRegisterMapped | cudaHostRegisterPortable), "register the shm block", err, device) ||
         !check(cudaHostGetDevicePointer((void**) &helper.z_shm_x_, (uint8_t*) base + L.off_x, 0), "map x", err, device) ||
@@ -1338,24 +1260,18 @@ int RemoteExperts::serve_shm_main(int argc, char** argv) {
         return 1;
     }
     hd->version = rshm::kVersion;
-    __atomic_store_n(&hd->magic, rshm::kMagic, __ATOMIC_RELEASE);
-    signal(SIGTERM, rshm_on_signal);
-    signal(SIGINT, rshm_on_signal);
-    signal(SIGHUP, rshm_on_signal);
-    if (const char* c = std::getenv("STRATA_RSHM_CPU"); c != nullptr && c[0] != '\0') {   // pin the serving thread
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(std::atoi(c), &set);
-        sched_setaffinity(0, sizeof set, &set);
-    }
+    rshm::full_fence();
+    hd->magic = rshm::kMagic;
+    rshm::stop_install();
+    if (const char* c = std::getenv("STRATA_RSHM_CPU"); c != nullptr && c[0] != '\0') (void) rshm::bind_thread(std::atoi(c));
     rshm::hstore(hd->helper_state, rshm::ST_IDLE);
-    std::fprintf(stderr, "strata --remote-expert-serve: %s on GPU %d (%s): %.2f GiB VRAM offered for experts, window %u rows, %s; /dev/shm/%s\n",
+    std::fprintf(stderr, "strata --remote-expert-serve: %s on GPU %d (%s): %.2f GiB VRAM offered for experts, window %u rows, %s\n",
                  name.c_str(), device, prop.name, (double) offer / 1073741824.0, max_t,
-                 helper.pipe_ ? "jobs taken by queued kernels" : "jobs launched per layer", name.c_str());
+                 helper.pipe_ ? "jobs taken by queued kernels" : "jobs launched per layer");
     const uint32_t spin_us = env_u32("STRATA_RSHM_SPIN_US", 20000);
     std::vector<std::pair<int32_t, int32_t>> loaded;
     uint32_t seen = rshm::hload(hd->lead_ready);
-    while (!g_rshm_stop) {
+    while (!rshm::stop_requested()) {
         const uint32_t ls = rshm::hload(hd->lead_ready);
         if (ls == seen) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
         seen = ls;
@@ -1381,7 +1297,7 @@ int RemoteExperts::serve_shm_main(int argc, char** argv) {
             std::snprintf(hd->helper_err, sizeof hd->helper_err, "%s", err.c_str());
             std::fprintf(stderr, "strata --remote-expert-serve: session %u: %s\n", ls, err.c_str());
             rshm::hstore(hd->helper_state, rshm::ST_FAILED);
-            while (!g_rshm_stop && rshm::pid_alive(lead) && rshm::hload(hd->quit) == 0 && rshm::hload(hd->lead_ready) == ls)
+            while (!rshm::stop_requested() && rshm::pid_alive(lead) && rshm::hload(hd->quit) == 0 && rshm::hload(hd->lead_ready) == ls)
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             rshm::hstore(hd->helper_state, rshm::ST_IDLE);
             continue;
@@ -1396,18 +1312,24 @@ int RemoteExperts::serve_shm_main(int argc, char** argv) {
         uint32_t last = 0;
         uint64_t jobs = 0;
         double busy_s = 0;
-        auto t_last = std::chrono::steady_clock::now();
         if (helper.pipe_) {
             std::string perr;
-            const auto r = helper.serve_pipe_(hd, lead, ls, perr);
+            rshm::PipeStats st;
+            auto* pm = (RemoteMeta*) helper.d_pmeta_;
+            PipeOps ops{helper, hd, perr, {pm->ptr, pm->start, pm->dst, pm->tok, &pm->count}};
+            (void) rshm::serve_pipe(hd, ops, helper.bell_, (uint32_t) lead, ls, g.n_layers, (double) spin_us, st);
             if (!perr.empty()) std::fprintf(stderr, "strata --remote-expert-serve: %s\n", perr.c_str());
             std::fprintf(stderr, "strata --remote-expert-serve: session %u ended: %llu jobs through the queued kernels, %llu layer-windows "
-                                 "with no rows here\n", ls, (unsigned long long) r.first,
-                         (unsigned long long) r.second);
+                                 "with no rows here; %llu takes gave up, %llu jobs launched from the host, %llu more after a take that "
+                                 "could not; slept %llu times\n", ls, (unsigned long long) st.jobs, (unsigned long long) st.empty,
+                         (unsigned long long) st.gave_up, (unsigned long long) st.classic, (unsigned long long) st.redone,
+                         (unsigned long long) st.parked);
             rshm::hstore(hd->helper_state, rshm::ST_IDLE);
             continue;
         }
-        for (uint32_t it = 1; !g_rshm_stop; ++it) {
+        rshm::Idle idle(hd, &helper.bell_, (double) spin_us, 50);
+        uint64_t slept = helper.bell_.sleeps();
+        for (uint32_t it = 1; !rshm::stop_requested(); ++it) {
             const uint32_t js = rshm::hload(hd->job_seq);
             if (js != last && hd->ring[js & rshm::kRingMask] < 0) {   // no rows here: nothing to compute, the lead does not wait
                 last = js;
@@ -1427,18 +1349,19 @@ int RemoteExperts::serve_shm_main(int argc, char** argv) {
                 last = js;
                 if (!jok || !helper.serve_signal_) rshm::hstore(hd->done_seq, js);   // else the stream publishes it
                 rshm::hstore(hd->passed_seq, js);
-                t_last = std::chrono::steady_clock::now();
-                busy_s += std::chrono::duration<double>(t_last - j0).count();
+                idle.active();
+                busy_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - j0).count();
                 ++jobs;
                 continue;
             }
             if ((it & 0xfffu) == 0) {
                 if (rshm::hload(hd->quit) != 0 || !rshm::pid_alive(lead) || rshm::hload(hd->lead_ready) != ls) break;
             }
-            if (std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_last).count() > (double) spin_us)
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
-            else
-                spin_pause();
+            idle.wait([&] { return rshm::hload(hd->job_seq) != last || rshm::hload(hd->quit) != 0 || rshm::hload(hd->lead_ready) != ls; }, 50);
+            if (helper.bell_.sleeps() != slept) {   // (the count above runs slowly while it sleeps)
+                slept = helper.bell_.sleeps();
+                if (!rshm::pid_alive(lead)) break;
+            }
         }
         std::fprintf(stderr, "strata --remote-expert-serve: session %u ended: %llu jobs, %.1f s on the GPU side (per job: %.1f us metadata "
                              "copy, %.1f us launches, %.1f us waiting for the kernels)\n", ls, (unsigned long long) jobs, busy_s,
@@ -1448,10 +1371,11 @@ int RemoteExperts::serve_shm_main(int argc, char** argv) {
         rshm::hstore(hd->helper_state, rshm::ST_IDLE);
     }
     cudaHostUnregister(base);
+    helper.bell_.close();
     rshm::shm_remove(name);
     rshm::shm_close(base, L.total);
     std::fprintf(stderr, "strata --remote-expert-serve: stopped\n");
+    rshm::stop_finished();
     return 0;
-#endif
 }
 } // namespace strata::core
