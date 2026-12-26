@@ -158,7 +158,9 @@ public:
         if (!ready()) { sleep_(seen, ms); ++sleeps_; }
         hstore(hd_->parked, 0);
     }
+    /// Without open() (a helper that never parks): nothing to wake.
     void ring() {
+        if (hd_ == nullptr) return;
         full_fence();
         if (hload(hd_->parked) != 0) wake_();
     }

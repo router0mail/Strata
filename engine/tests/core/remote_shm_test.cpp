@@ -183,6 +183,7 @@ void test_processes(const std::string& name) {
 
     // bell: jobs posted around the moment the helper parks
     Bell bell;
+    bell.ring();   // not opened (a helper that naps instead of parking): the lead rings at its end all the same
     check(bell.open(old, false, err), "bell: the lead opens it");
     std::mt19937 rng(7);
     const int kJobs = 20000;
