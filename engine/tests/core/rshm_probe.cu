@@ -1,7 +1,7 @@
 // rshm_probe - does the expert helper's hand-off work on this PC, and how long does a layer take?  A small program for a PC with cards of
 // two makes: the CUDA build and the HIP build of it talk to each other as the lead and the helper do.  No model is needed.
 //
-//   rshm_probe info                            the PC, the card, its link
+//   rshm_probe info                            the cards and the link of the one used
 //   rshm_probe check [--device N]              one process: is the named block accepted by the GPU runtime; does a running kernel see
 //                                              the host's write; does the time limit hold
 //   rshm_probe serve NAME [--device N] [--take-us U]     the helper (start this first); ends after the lead, or by itself after two minutes
@@ -18,9 +18,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#if defined(_WIN32)
-#include <windows.h>
-#endif
 #include <vector>
 
 using namespace strata::core::rshm;
@@ -196,13 +193,6 @@ Hdr* make(const std::string& name, uint64_t& bytes, std::string& err, bool parks
 void publish(Hdr* hd) { hd->version = kVersion; full_fence(); hd->magic = kMagic; hstore(hd->helper_state, ST_IDLE); }
 
 int info() {
-#if defined(_WIN32)
-    using Fn = LONG(WINAPI*)(OSVERSIONINFOW*);
-    OSVERSIONINFOW v{};
-    v.dwOSVersionInfoSize = sizeof v;
-    if (const auto f = (Fn) (void*) GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion")) (void) f(&v);
-    std::printf("Windows %lu.%lu build %lu, %lu logical processors\n", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber, GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
-#endif
     int n = 0, drv = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) { (void) cudaGetLastError(); n = 0; }
     (void) cudaDriverGetVersion(&drv);
