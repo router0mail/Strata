@@ -1,0 +1,76 @@
+name: Expert helper engines (Windows)
+# The two engines of the expert helper for one tester's cards: NVIDIA sm_120 leads, AMD gfx1200 / gfx1201 helps. Builds only, no card here. Never part of a PR.
+on:
+  workflow_dispatch:
+  push:
+    branches: [helper-windows-engines]
+permissions:
+  contents: read
+concurrency:
+  group: helper-engines
+  cancel-in-progress: true
+jobs:
+  nvidia:
+    runs-on: windows-2022
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: CUDA 13.0 (NVIDIA's redistributable archives)
+        shell: pwsh
+        run: |
+          $b = 'https://developer.download.nvidia.com/compute/cuda/redist/'
+          $m = Invoke-RestMethod "${b}redistrib_13.0.2.json"
+          New-Item -ItemType Directory D:\cuda, D:\z | Out-Null
+          foreach ($k in 'cuda_nvcc','cuda_cudart','cuda_crt','libnvvm','cuda_cccl','cuda_nvml_dev','cuda_profiler_api','libnvjitlink','libcublas') {
+            $w = $m.$k.'windows-x86_64'; $z = "D:\z\$k.zip"
+            Invoke-WebRequest ($b + $w.relative_path) -OutFile $z
+            if ((Get-FileHash $z -Algorithm SHA256).Hash -ne $w.sha256) { throw "${k}: wrong checksum" }
+            Expand-Archive $z D:\z\$k; Copy-Item "D:\z\$k\*\*" D:\cuda -Recurse -Force; Remove-Item D:\z\$k, $z -Recurse -Force
+          }
+      - name: Build and package
+        shell: cmd
+        env:
+          CUDA_PATH_V13_0: D:\cuda
+          CUDA_PATH: D:\cuda
+          ARCHS: "120"
+          BUILD_JOBS: "3"
+          BUILD: D:\b
+          BUILD_VISION_DIR: D:\bv
+          OUT: D:\out
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          python tools\packaging\build_cuda_windows.py cuda13 || exit /b 1
+      - uses: actions/upload-artifact@v4
+        with: { name: engine-nvidia-sm120, path: D:\out, retention-days: 5 }
+  amd:
+    runs-on: windows-2022
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Build and package
+        shell: cmd
+        env:
+          STRATA_HIP_ARCHS: gfx1200;gfx1201
+          STRATA_NO_VISION: "1"
+          STRATA_NO_SPLIT: "1"
+          STRATA_CMAKE_EXTRA: -DSTRATA_WINDOW_MAX_T=8
+          ROCM_VENV: D:\rocm
+          BUILD_DIR: D:\b
+          DIST_DIR: D:\dist
+          PIP_NO_CACHE_DIR: "1"
+        run: call terminal\tools\hip\build_windows.bat
+      - name: Does the helper mode answer (no card, no model here)
+        shell: cmd
+        run: |
+          set "PATH=D:\rocm\Lib\site-packages\_rocm_sdk_devel\bin;%PATH%"
+          D:\b\strata.exe --remote-expert-serve
+          echo exit code %errorlevel% (2: the usage line, as expected)
+          exit /b 0
+      - uses: actions/upload-artifact@v4
+        with: { name: engine-amd-gfx120x, path: D:\dist, retention-days: 5 }
