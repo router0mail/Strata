@@ -17,6 +17,7 @@
 //   lead  : quit = 1 when it closes; the helper also drops the session when the lead's process is gone
 // Per layer-window: the lead writes {layer, n_tok, groups, rows}, the group table and x, then job_seq = n; the helper
 // computes and writes the compact rows, then done_seq = n (job_status != 0: the helper failed that job).
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -75,6 +76,10 @@ struct Hdr {
     Line passed_seq, redo_seq, cancel, gave_up, parked, bell;
     int32_t ring[kRing];
 };
+
+// The two processes may come from two compilers (MSVC under CUDA, clang under HIP): both must lay the block out alike.
+static_assert(sizeof(Hdr) == 3200 && offsetof(Hdr, off_pairs) == 160 && offsetof(Hdr, helper_born) == 480 && offsetof(Hdr, job_seq) == 1024 &&
+              offsetof(Hdr, job) == 1280 && offsetof(Hdr, ring) == 2176, "the shared block's layout changed: raise kVersion and these numbers");
 
 // the group table of one job: per group its expert and first row; per row its packed destination and token
 struct Groups {
